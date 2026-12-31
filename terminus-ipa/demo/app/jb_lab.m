@@ -17,8 +17,43 @@
 #import "jb_lab.h"
 #import "krw.h"
 
+#import <fcntl.h>
 #import <string.h>
 #import <unistd.h>
+
+// Progress log.  Every line is written to Documents/jb_lab.log with a single
+// unbuffered write(2), so it survives the process being jetsam-killed mid-run
+// (which is what happened in the KASLR memory squeeze on the first attempt).
+static NSString *JBLabLogPath(void)
+{
+    return [NSHomeDirectory()
+        stringByAppendingPathComponent:@"Documents/jb_lab.log"];
+}
+
+static void JBLabLog(NSString *line)
+{
+    NSLog(@"[JBLab] %@", line);
+    static NSLock *logLock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ logLock = [NSLock new]; });
+    NSData *data = [[line stringByAppendingString:@"\n"]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    [logLock lock];
+    int fd = open(JBLabLogPath().fileSystemRepresentation,
+                  O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        (void)write(fd, data.bytes, data.length);
+        close(fd);
+    }
+    [logLock unlock];
+}
+
+static void JBLabLogReset(void)
+{
+    int fd = open(JBLabLogPath().fileSystemRepresentation,
+                  O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
 
 #define JB_ALLPROC_STATIC 0xfffffff00b364580ULL
 #define JB_KBASE_STATIC   0xfffffff00700c000ULL
@@ -182,21 +217,24 @@ NSString *JBLabReconReadOnly(void)
 void JBLabRun(void (^done)(NSString *summary))
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        JBLabLogReset();
+        JBLabLog([NSString stringWithFormat:@"=== JBLabRun start %@ ===",
+            NSDate.date]);
         if (!krw_is_ready()) {
             int status = krw_init(^(NSString *line) {
-                NSLog(@"[JBLab] %@", line);
+                JBLabLog(line);
             });
             if (status != KRWStatusOK) {
                 NSString *message = [NSString stringWithFormat:
                     @"krw_init failed (status=%d): %@", status,
                     krw_last_error()];
-                NSLog(@"[JBLab] %@", message);
+                JBLabLog(message);
                 done(message);
                 return;
             }
         }
         NSString *report = JBLabReconReadOnly();
-        NSLog(@"[JBLab] %@", report);
+        JBLabLog(report);
         done(report);
     });
 }
