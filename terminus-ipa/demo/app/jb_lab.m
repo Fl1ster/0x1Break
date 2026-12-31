@@ -30,6 +30,20 @@ static NSString *JBLabLogPath(void)
         stringByAppendingPathComponent:@"Documents/jb_lab.log"];
 }
 
+NSURL *JBLabLogFileURL(void)
+{
+    return [NSURL fileURLWithPath:JBLabLogPath()];
+}
+
+NSString *JBLabReadLog(void)
+{
+    NSString *path = JBLabLogPath();
+    NSString *log = [NSString stringWithContentsOfFile:path
+                                               encoding:NSUTF8StringEncoding
+                                                  error:nil];
+    return log ?: @"Лог пока пуст. Нажмите кнопку лаборатории.";
+}
+
 static void JBLabLog(NSString *line)
 {
     NSLog(@"[JBLab] %@", line);

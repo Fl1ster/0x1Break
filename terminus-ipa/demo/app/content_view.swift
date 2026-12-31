@@ -17,6 +17,10 @@ struct ContentView: View {
     @State private var phase: Phase = .idle
     @State private var labBusy = false
     @State private var labOutput = ""
+    @State private var showLogShare = false
+    @State private var logRefresh = Date()
+
+    private let logTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     private var title: String {
         switch phase {
@@ -64,6 +68,24 @@ struct ContentView: View {
                 .padding(.horizontal, 12)
             }
 
+            HStack(spacing: 12) {
+                Button {
+                    labOutput = JBLabReadLog()
+                    showLogShare = true
+                } label: {
+                    Label("Скачать логи", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!FileManager.default.fileExists(
+                    atPath: JBLabLogFileURL().path ?? ""))
+
+                if labBusy {
+                    Text("идёт запись…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
             Button(action: run) {
                 Text(title)
                     .foregroundColor(isBlue ? .blue : .primary)
@@ -84,7 +106,16 @@ struct ContentView: View {
         }
         .navigationTitle("0x1Break")
         .navigationBarTitleDisplayMode(.inline)
+        .onReceive(logTimer) { tick in
+            logRefresh = tick
+            guard labBusy else { return }
+            let current = JBLabReadLog()
+            if current != labOutput {
+                labOutput = current
+            }
+        }
         .onAppear {
+            labOutput = JBLabReadLog()
             if CommandLine.arguments.contains("--auto-run") {
                 // Give the first frame a moment to render before starting.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -92,12 +123,15 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(isPresented: $showLogShare) {
+            ActivityView(activityItems: [JBLabLogFileURL()])
+        }
     }
 
     private func runLab() {
         guard !labBusy, phase == .idle else { return }
         labBusy = true
-        labOutput = ""
+        labOutput = JBLabReadLog()
         UIApplication.shared.isIdleTimerDisabled = true
         JBLabRun { summary in
             DispatchQueue.main.async {
@@ -139,4 +173,14 @@ struct ContentView: View {
             }
         }
     }
+}
+
+private struct ActivityView: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

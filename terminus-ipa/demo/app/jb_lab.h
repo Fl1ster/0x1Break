@@ -12,4 +12,11 @@ FOUNDATION_EXPORT void JBLabRun(void (^done)(NSString *summary));
 /// session. Returns the human-readable report.
 FOUNDATION_EXPORT NSString *JBLabReconReadOnly(void);
 
+/// Returns the current on-device lab log. Safe to call while JBLabRun is
+/// active; the file is appended with individual writes.
+FOUNDATION_EXPORT NSString *JBLabReadLog(void);
+
+/// Returns the URL used by the iOS share sheet for the lab log.
+FOUNDATION_EXPORT NSURL *JBLabLogFileURL(void);
+
 NS_ASSUME_NONNULL_END
