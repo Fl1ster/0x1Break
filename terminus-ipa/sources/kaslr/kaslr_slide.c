@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
+#include <mach/task_info.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -484,7 +485,17 @@ static double kstack_park(int n)
  * into the pageout scan, since iOS already keeps little memory free.
  * squeeze_hold() runs every groom tick and keeps the hold at that edge. */
 #define SQ_CHUNK (16u << 20)
-#define SQ_APP_MARGIN (384ull << 20)
+/* JB-lab fork: headroom left to the rest of the system while squeezing.
+ * Upstream used 384 MB; on an 8 GB iPhone 15 Pro Max that was not enough and
+ * the app was jetsam-killed during the fill (Demo.log stopped right after
+ * 'memory: ... available to this app before jetsam').  768 MB keeps a wider
+ * safety margin.  Both knobs can be overridden without rebuilding by creating
+ *   Documents/lab_margin_mb.txt  (default 768, clamped 128..8192)
+ *   Documents/lab_cap_mb.txt     (default 0 = off; hard cap on held MB)
+ * in the app's Documents folder (Files -> On My iPhone -> 0x1Break). */
+static size_t g_margin_bytes = 768ull << 20;
+static size_t g_cap_bytes;
+static char g_knob_directory[1024];
 static void **sq;
 static volatile int sq_n;
 static int sq_cap;
@@ -526,26 +537,81 @@ static void sq_fill(uint64_t *p, uint64_t x)
 		memcpy(p + o, p, 1u << 20);
 }
 
+/* JB-lab fork: current phys_footprint in MB, for the squeeze log lines. */
+static size_t footprint_mb(void)
+{
+	task_vm_info_data_t info;
+	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info,
+	              &count) != KERN_SUCCESS)
+		return 0;
+	return (size_t)(info.phys_footprint >> 20);
+}
+
+/* JB-lab fork: read a non-negative integer (MB) from Documents/<name>.
+ * Returns fallbackMb when the file is missing, empty, or not a number. */
+static size_t read_knob_mb(const char *name, size_t fallbackMb)
+{
+	char path[1200];
+	if (!g_knob_directory[0] ||
+	    snprintf(path, sizeof path, "%s/%s", g_knob_directory, name) >=
+	        (int)sizeof path)
+		return fallbackMb;
+	int fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return fallbackMb;
+	char buf[64];
+	ssize_t n = read(fd, buf, sizeof buf - 1);
+	close(fd);
+	if (n <= 0)
+		return fallbackMb;
+	buf[n] = '\0';
+	char *end = NULL;
+	long v = strtol(buf, &end, 10);
+	if (end == buf || v < 0)
+		return fallbackMb;
+	return (size_t)v;
+}
+
 /* Returns the MB held. */
 static size_t squeeze(void)
 {
 	size_t avail = os_proc_available_memory();
 	if (!avail)
 		return 0;
+	printf("[*] squeeze: avail=%zu MB footprint=%zu MB margin=%zu MB cap=%zu MB%s\n",
+	       avail >> 20, footprint_mb(), g_margin_bytes >> 20,
+	       g_cap_bytes >> 20, g_cap_bytes ? "" : " (off)");
 	sq_cap = (int)(avail / SQ_CHUNK) + 1;
 	if (!(sq = calloc((size_t)sq_cap, sizeof *sq)))
 		return 0;
 	uint64_t x = 0x243F6A8885A308D3ull ^ (uint64_t)getpid();
-	while (sq_n < sq_cap && os_proc_available_memory() > SQ_APP_MARGIN + SQ_CHUNK) {
+	while (sq_n < sq_cap &&
+	       os_proc_available_memory() > g_margin_bytes + SQ_CHUNK) {
+		if (g_cap_bytes && footprint_mb() >= (g_cap_bytes >> 20)) {
+			printf("[*] squeeze: cap reached at %zu MB held\n",
+			       (size_t)sq_n * (SQ_CHUNK >> 20));
+			break;
+		}
 		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANON, -1, 0);
-		if (p == MAP_FAILED)
+		if (p == MAP_FAILED) {
+			printf("[*] squeeze: mmap failed at %zu MB held: %s\n",
+			       (size_t)sq_n * (SQ_CHUNK >> 20), strerror(errno));
 			break;
+		}
 		sq_fill(p, x ^ (uint64_t)sq_n << 32);
 		sq[sq_n++] = p;
+		if (sq_n % 8 == 0)
+			printf("[*] squeeze: held=%zu MB avail=%zu MB footprint=%zu MB\n",
+			       (size_t)sq_n * (SQ_CHUNK >> 20),
+			       os_proc_available_memory() >> 20, footprint_mb());
 	}
 	sustain_stop = 0;
 	sustain_live = !pthread_create(&sustain_tid, NULL, sustain_thread, NULL);
+	printf("[*] squeeze: done held=%zu MB avail=%zu MB footprint=%zu MB\n",
+	       (size_t)sq_n * (SQ_CHUNK >> 20),
+	       os_proc_available_memory() >> 20, footprint_mb());
 	return (size_t)sq_n * (SQ_CHUNK >> 20);
 }
 
@@ -557,12 +623,14 @@ static void squeeze_hold(void)
 	if (!sq)
 		return;
 	size_t avail = os_proc_available_memory();
-	if (avail < SQ_APP_MARGIN / 2 && sq_n > 0) {
+	/* JB-lab fork: hold the floor at the configured margin (upstream let it
+	 * sink to half the margin). */
+	if (avail < g_margin_bytes && sq_n > 0) {
 		pthread_mutex_lock(&sq_lock);
 		munmap(sq[--sq_n], SQ_CHUNK);
 		sq[sq_n] = NULL;
 		pthread_mutex_unlock(&sq_lock);
-	} else if (avail > SQ_APP_MARGIN + SQ_CHUNK && sq_n < sq_cap) {
+	} else if (avail > g_margin_bytes + SQ_CHUNK && sq_n < sq_cap) {
 		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANON, -1, 0);
 		if (p != MAP_FAILED) {
@@ -945,6 +1013,21 @@ KSLideStatus kslide_resolve(const char *kernelcachePath,
 		timeoutSeconds = 60;
 	if (timeoutSeconds > 600)
 		timeoutSeconds = 600;
+	/* JB-lab fork: optional squeeze tuning files in Documents. */
+	snprintf(g_knob_directory, sizeof g_knob_directory, "%s",
+	         writableDirectory);
+	{
+		size_t mb = read_knob_mb("lab_margin_mb.txt", 768);
+		if (mb < 128)
+			mb = 128;
+		if (mb > 8192)
+			mb = 8192;
+		g_margin_bytes = mb << 20;
+		mb = read_knob_mb("lab_cap_mb.txt", 0);
+		if (mb > 16384)
+			mb = 16384;
+		g_cap_bytes = mb << 20;
+	}
 	if (setenv("KSLIDE_KC", kernelcachePath, 1) != 0) {
 		snprintf(g_reason, sizeof g_reason, "cannot select kernelcache: %s",
 		         strerror(errno));
