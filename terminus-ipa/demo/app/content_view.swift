@@ -15,10 +15,12 @@ struct ContentView: View {
     }
 
     @State private var phase: Phase = .idle
+    @State private var labBusy = false
+    @State private var labOutput = ""
 
     private var title: String {
         switch phase {
-        case .idle: return "run 0x1Break"
+        case .idle: return "run 0x1Break overlay demo"
         case .failed: return "failed — reboot and try again"
         case .kaslr: return "defeating kASLR..."
         case .exploit: return "running exploit..."
@@ -39,15 +41,36 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack {
+        VStack(spacing: 14) {
             Spacer()
+            Button(action: runLab) {
+                Text(labBusy ? "lab: KASLR + KRW + recon..."
+                             : "LAB: KRW recon (read-only)")
+                    .foregroundColor(labBusy ? .primary : .green)
+                    .multilineTextAlignment(.center)
+            }
+            .buttonStyle(.plain)
+            .disabled(labBusy || phase != .idle)
+
+            if !labOutput.isEmpty {
+                ScrollView {
+                    Text(labOutput)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 300)
+                .padding(.horizontal, 12)
+            }
+
             Button(action: run) {
                 Text(title)
                     .foregroundColor(isBlue ? .blue : .primary)
                     .multilineTextAlignment(.center)
             }
             .buttonStyle(.plain)
-            .disabled(!isEnabled)
+            .disabled(!isEnabled || labBusy)
             if phase == .failed {
                 Text(String(cString: DemoLastFailureText()))
                     .font(.footnote)
@@ -67,6 +90,20 @@ struct ContentView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     run()
                 }
+            }
+        }
+    }
+
+    private func runLab() {
+        guard !labBusy, phase == .idle else { return }
+        labBusy = true
+        labOutput = ""
+        UIApplication.shared.isIdleTimerDisabled = true
+        JBLabRun { summary in
+            DispatchQueue.main.async {
+                self.labOutput = summary
+                self.labBusy = false
+                UIApplication.shared.isIdleTimerDisabled = false
             }
         }
     }

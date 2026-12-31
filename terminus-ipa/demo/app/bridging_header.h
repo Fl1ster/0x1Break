@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "jb_lab.h"
 
 // UI phases reported to SwiftUI. Keep in sync with content_view.swift.
 typedef NS_ENUM(NSInteger, DemoPhase) {
@@ -21,5 +22,8 @@ void RemoteCallRun(void (^phase)(DemoPhase phase));
 /// Last logged failure line, for on-screen diagnostics.
 const char *DemoLastFailureText(void);
 
-/// Uploads the tail of Demo.log over the air for diagnostics.
+/// Kept for source compatibility. In the JB lab fork this is a no-op:
+/// over-the-air log upload has been removed (no network egress).
 void DemoUploadLogOTA(void);
+
+// JBLabRun() is declared in jb_lab.h (imported above).
